@@ -26,6 +26,7 @@ import { PaymentStep } from './decorators/payment-step.decorator'
 import { PaymentSessionService } from './services/payment-session.service'
 
 import { ApiTags } from '@nestjs/swagger'
+import { PaymentStatus } from '@prisma/client'
 
 @Controller('iris-pay')
 @ApiTags()
@@ -90,7 +91,10 @@ export class IrisPayController {
       const result = await this.irisPayService.finalizePayment(paymentId)
       this.paymentSessionService.clearSession(res)
       return {
-        status: result.status,
+        // The frontend knows nothing about pending_approval; to the donor it is
+        // still "waiting" until the bank's answer is final.
+        status:
+          result.status === PaymentStatus.pending_approval ? PaymentStatus.waiting : result.status,
         donationId: result.donationId,
         reason: result.reason,
       }

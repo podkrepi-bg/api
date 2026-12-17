@@ -738,6 +738,7 @@ Enum PaymentStatus {
   deleted
   refund
   paymentRequested
+  pending_approval
 }
 
 Enum RecurringDonationStatus {
