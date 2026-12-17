@@ -18,6 +18,8 @@ export enum TemplateType {
   createCampaignApplicationAdmin = 'create-campaign-application-admin',
   createCampaignApplicationOrganizer = 'create-campaign-application-organizer',
   corporateActivation = 'corporate-activation',
+  irisPaymentFailed = 'iris-payment-failed',
+  irisPaymentFailedInternal = 'iris-payment-failed-internal',
 }
 export type TemplateTypeKeys = keyof typeof TemplateType
 export type TemplateTypeValues = typeof TemplateType[TemplateTypeKeys]
@@ -112,6 +114,31 @@ export class RefundDonationEmailDto extends EmailTemplate<{
   currency: string
 }> {
   name = TemplateType.refundDonation
+}
+
+export class IrisPaymentFailedEmailDto extends EmailTemplate<{
+  campaignName: string
+  amount: string
+  currency: string
+  reason?: string
+}> {
+  name = TemplateType.irisPaymentFailed
+}
+
+export class IrisPaymentFailedInternalEmailDto extends EmailTemplate<{
+  campaignName: string
+  amount: string
+  currency: string
+  reason?: string
+  paymentId: string
+  donationId: string
+  hookHash: string
+  billingName?: string
+  billingEmail?: string
+  lateReversal: boolean
+  campaignCompleted: boolean
+}> {
+  name = TemplateType.irisPaymentFailedInternal
 }
 
 export class CreateCampaignApplicationAdminEmailDto extends EmailTemplate<{

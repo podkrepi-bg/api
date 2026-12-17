@@ -49,6 +49,10 @@ export default () => ({
     transactionsEndPoint: process.env.IRIS_API_URL + '/transactions',
     paymentSessionSecret: process.env.PAYMENT_SESSION_SECRET,
     irisWebhookSecret: process.env.IRIS_WEBHOOK_SECRET,
+    // How long IRIS must keep reporting CONFIRMED before we treat a payment as settled
+    settleMinutes: Number(process.env.IRIS_SETTLE_MINUTES ?? 5),
+    // How long after settling we keep re-checking a payment for a late bank rejection (0 disables)
+    lateCheckHours: Number(process.env.IRIS_LATE_CHECK_HOURS ?? 24),
   },
   mail: {
     billingAdminEmail: process.env.BILLING_ADMIN_MAIL,

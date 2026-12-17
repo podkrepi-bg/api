@@ -62,4 +62,6 @@ export const validationSchema = Joi.object({
   // Iris Pay
   PAYMENT_SESSION_SECRET: Joi.string().required(),
   IRIS_WEBHOOK_SECRET: Joi.string().required(),
+  IRIS_SETTLE_MINUTES: Joi.number().min(0).default(5),
+  IRIS_LATE_CHECK_HOURS: Joi.number().min(0).default(24),
 })

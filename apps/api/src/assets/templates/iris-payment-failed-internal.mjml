@@ -1,0 +1,49 @@
+<mjml>
+  <mj-body background-color="#ffffff" font-size="13px" width="90%">
+    <mj-section
+      background-color="#009FE3"
+      vertical-align="top"
+      padding-bottom="0px"
+      padding-top="0">
+      <mj-column vertical-align="top" width="100%">
+        <mj-text
+          align="left"
+          color="#ffffff"
+          font-size="45px"
+          font-weight="bold"
+          font-family="open Sans Helvetica, Arial, sans-serif"
+          padding-left="25px"
+          padding-right="25px"
+          padding-bottom="30px"
+          padding-top="50px">
+          Отхвърлено IRIS плащане
+        </mj-text>
+      </mj-column>
+    </mj-section>
+    <mj-section background-color="#009fe3" padding-bottom="20px" padding-top="20px">
+      <mj-column vertical-align="middle" width="100%">
+        <mj-text
+          align="left"
+          color="#ffffff"
+          font-size="15px"
+          font-family="open Sans Helvetica, Arial, sans-serif"
+          padding-left="25px"
+          padding-right="25px">
+          Банката на дарителя отказа IRIS плащане, което IRIS първоначално беше потвърдил. Плащането
+          е маркирано като declined и дарителят е уведомен.<br /><br />
+
+          {{#if lateReversal}} Плащането вече беше отчетено като успешно, затова сумата е извадена
+          от баланса на кампанията. {{#if campaignCompleted}} Кампанията е маркирана като завършена
+          — проверете дали трябва да бъде отворена отново.{{/if}}<br /><br />{{/if}} Кампания:
+          {{campaignName}}<br />
+          Сума: {{amount}} {{currency}}<br />
+          Дарител: {{billingName}} ({{billingEmail}})<br />
+          Payment ID: {{paymentId}}<br />
+          Donation ID: {{donationId}}<br />
+          IRIS hookHash: {{hookHash}}<br />
+          Причина (IRIS reasonForFail): {{#if reason}}{{reason}}{{else}}няма{{/if}}
+        </mj-text>
+      </mj-column>
+    </mj-section>
+  </mj-body>
+</mjml>

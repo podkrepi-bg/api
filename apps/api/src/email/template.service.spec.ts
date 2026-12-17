@@ -1,4 +1,8 @@
-import { CreateCampaignApplicationOrganizerEmailDto } from './template.interface'
+import {
+  CreateCampaignApplicationOrganizerEmailDto,
+  IrisPaymentFailedEmailDto,
+  IrisPaymentFailedInternalEmailDto,
+} from './template.interface'
 import { TemplateServiceSpecAdapter } from './template.service.spec-adapter'
 
 describe('Template service', () => {
@@ -243,5 +247,41 @@ describe('Template service', () => {
     `)
     /* eslint-enable */
     // prettier-ignore-start
+  })
+
+  it('renders the IRIS payment failed email for the donor', async () => {
+    const rendered = await s.getTemplate(
+      new IrisPaymentFailedEmailDto({
+        campaignName: 'Help Ivan',
+        amount: '10.00',
+        currency: 'EUR',
+        reason: 'insufficient funds',
+      }),
+    )
+    expect(rendered.metadata.subject).toBe('Вашето дарение в Подкрепи.бг не беше осъществено')
+    expect(rendered.html).toContain('Help Ivan')
+    expect(rendered.html).toContain('10.00')
+    expect(rendered.html).toContain('insufficient funds')
+  })
+
+  it('renders the IRIS payment failed alert for the billing admin', async () => {
+    const rendered = await s.getTemplate(
+      new IrisPaymentFailedInternalEmailDto({
+        campaignName: 'Help Ivan',
+        amount: '10.00',
+        currency: 'EUR',
+        paymentId: 'pay-1',
+        donationId: 'don-1',
+        hookHash: 'hook-1',
+        billingName: 'John',
+        billingEmail: 'john@example.com',
+        lateReversal: true,
+        campaignCompleted: true,
+      }),
+    )
+    expect(rendered.metadata.subject).toBe('Отхвърлено IRIS плащане')
+    expect(rendered.html).toContain('pay-1')
+    expect(rendered.html).toContain('извадена от баланса')
+    expect(rendered.html).toContain('маркирана като завършена')
   })
 })
