@@ -5,7 +5,13 @@ on:
   pull_request:
     branches: [master]
 
+permissions:
+  contents: read
+
 jobs:
+  # Fork and Dependabot PRs get no secrets under pull_request, so the security
+  # checks run for them in check-pr-external.yml once a maintainer adds the
+  # `run tests` label. API tests (tests.yml) run for every PR.
   security-checks:
     name: Security tests
     if: |

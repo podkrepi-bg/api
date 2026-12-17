@@ -2,9 +2,21 @@ name: Security checks
 
 on:
   workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to build and scan. Defaults to the triggering commit.'
+        type: string
+        required: false
+      untrusted:
+        description: 'Code under test is from a fork/Dependabot PR (external tests).'
+        type: boolean
+        default: false
     secrets:
       MONDOO_SECRET:
         required: true
+
+permissions:
+  contents: read
 
 jobs:
   build-api:
@@ -13,12 +25,19 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+          # Fork code is only checked out in the trusted workflow_run context
+          # after a maintainer added the `run tests` label (check-pr-external.yml).
+          allow-unsafe-pr-checkout: ${{ inputs.untrusted }}
 
       - name: Build
         uses: docker/build-push-action@v6
         env:
           NODE_ENV: production
         with:
+          context: .
           push: false
           target: production
           tags: ghcr.io/podkrepi-bg/api:pr
@@ -36,10 +55,17 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+          # Fork code is only checked out in the trusted workflow_run context
+          # after a maintainer added the `run tests` label (check-pr-external.yml).
+          allow-unsafe-pr-checkout: ${{ inputs.untrusted }}
 
       - name: Build
         uses: docker/build-push-action@v6
         with:
+          context: .
           push: false
           file: Dockerfile.migrations
           target: base
