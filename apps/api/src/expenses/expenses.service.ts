@@ -8,13 +8,23 @@ import { CreateExpenseFileDto } from './dto/create-expense-file.dto'
 import { S3Service } from '../s3/s3.service'
 import { Readable } from 'stream'
 import { ConfigService } from '@nestjs/config'
+import { EmailService } from '../email/email.service'
+import { ExpenseCreatedEmailDto } from '../email/template.interface'
 
 @Injectable()
 export class ExpensesService {
-  constructor(private prisma: PrismaService, private s3: S3Service, private readonly configService:ConfigService) { }
+  constructor(
+    private prisma: PrismaService,
+    private s3: S3Service,
+    private readonly configService: ConfigService,
+    private readonly emailService: EmailService,
+  ) {}
 
   private readonly S3_BUCKET_NAME = 'expenses-files'
-  private readonly bucketName: string = this.configService.get('EXPENSES_FILES_BUCKET', this.S3_BUCKET_NAME)
+  private readonly bucketName: string = this.configService.get(
+    'EXPENSES_FILES_BUCKET',
+    this.S3_BUCKET_NAME,
+  )
 
   /**
    * Creates an expense, while blocking the corresponding amount in the source vault.
@@ -195,5 +205,43 @@ export class ExpensesService {
     }
 
     return true
+  }
+
+  /**
+   * Notifies the billing admin that a new expense awaits approval.
+   */
+  async notifyAdminsForNewExpense(expense: Expense) {
+    const adminEmail = this.configService.get<string>('mail.billingAdminEmail', '')
+    if (!adminEmail) {
+      Logger.warn('BILLING_ADMIN_MAIL not set - skipping new expense notification')
+      return
+    }
+
+    const vault = await this.prisma.vault.findFirst({
+      where: { id: expense.vaultId },
+      select: { campaign: { select: { title: true, slug: true } } },
+    })
+    if (!vault?.campaign) return
+
+    const stage =
+      this.configService.get<string>('APP_ENV') === 'development' ? 'APP_URL_LOCAL' : 'APP_URL'
+    const appUrl = this.configService.get<string>(stage)
+
+    const mail = new ExpenseCreatedEmailDto({
+      campaignName: vault.campaign.title,
+      campaignLink: `${appUrl}/campaigns/${vault.campaign.slug}`,
+      expenseLink: `${appUrl}/admin/expenses/${expense.id}`,
+      expenseType: expense.type,
+      amount: (expense.amount / 100).toFixed(2),
+      currency: expense.currency,
+      description: expense.description ?? '',
+    })
+
+    await this.emailService.sendFromTemplate(
+      mail,
+      { to: [adminEmail] },
+      // Allow admins to receive the mail, regardless of unsubscribes
+      { bypassUnsubscribeManagement: { enable: true } },
+    )
   }
 }

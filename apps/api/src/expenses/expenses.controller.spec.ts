@@ -9,6 +9,10 @@ import { UpdateExpenseDto } from './dto/update-expense.dto'
 import { S3Service } from '../s3/s3.service'
 import { KeycloakTokenParsed } from '../auth/keycloak'
 import { ConfigModule } from '@nestjs/config'
+import { EmailService } from '../email/email.service'
+import { TemplateService } from '../email/template.service'
+import { ExpenseCreatedEmailDto } from '../email/template.interface'
+import { RealmViewSupporters } from '@podkrepi-bg/podkrepi-types'
 
 const mockData = [
   {
@@ -29,25 +33,36 @@ const mockData = [
   },
 ]
 
+const emailServiceMock = { sendFromTemplate: jest.fn().mockResolvedValue(undefined) }
+
 describe('ExpensesController', () => {
   let controller: ExpensesController
+  let service: ExpensesService
 
   beforeEach(async () => {
     prismaMock.expense.findMany.mockResolvedValue(mockData)
 
     const module: TestingModule = await Test.createTestingModule({
-      imports:[ConfigModule],
+      imports: [ConfigModule],
       controllers: [ExpensesController],
-      providers: [MockPrismaService, ExpensesService, S3Service],
+      providers: [
+        MockPrismaService,
+        ExpensesService,
+        S3Service,
+        TemplateService,
+        { provide: EmailService, useValue: emailServiceMock },
+      ],
     }).compile()
 
     controller = module.get<ExpensesController>(ExpensesController)
-  })
-
-  // Reset the mock after each test
-  >  afterEach(() => {
-    mockReset(prismaMock)
-  })
+    service = module.get<ExpensesService>(ExpensesService)
+  }) >
+    // Reset the mock after each test
+    afterEach(() => {
+      mockReset(prismaMock)
+      emailServiceMock.sendFromTemplate.mockClear()
+      jest.restoreAllMocks()
+    })
 
   it('should be defined', () => {
     expect(controller).toBeDefined()
@@ -278,6 +293,83 @@ describe('ExpensesController', () => {
       await expect(controller.update(user, expense.id, updateDto)).rejects.toThrow()
       expect(prismaMock.expense.update).not.toHaveBeenCalled()
       expect(prismaMock.vault.update).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('new expense notification', () => {
+    const expense = mockData[0]
+    const createDto = { ...expense } as CreateExpenseDto
+    const organizer = { sub: '00000000-0000-0000-0000-000000000013' } as KeycloakTokenParsed
+    const admin = {
+      sub: '00000000-0000-0000-0000-000000000099',
+      realm_access: { roles: [RealmViewSupporters.role.split(':').pop()] },
+    } as KeycloakTokenParsed
+
+    beforeEach(() => {
+      prismaMock.person.findFirst.mockResolvedValue({ id: 'p1' } as Person)
+      prismaMock.campaign.findFirst.mockResolvedValue({ id: 'c1' } as Campaign)
+      prismaMock.expense.create.mockResolvedValue(expense)
+      prismaMock.$transaction.mockResolvedValue([expense])
+    })
+
+    it('notifies admins when an organizer creates an expense', async () => {
+      const notify = jest.spyOn(service, 'notifyAdminsForNewExpense').mockResolvedValue()
+
+      await controller.create(organizer, createDto)
+
+      expect(notify).toHaveBeenCalledWith(expense)
+    })
+
+    it('does not notify when an admin creates an expense', async () => {
+      const notify = jest.spyOn(service, 'notifyAdminsForNewExpense').mockResolvedValue()
+
+      await controller.create(admin, createDto)
+
+      expect(notify).not.toHaveBeenCalled()
+    })
+
+    it('still returns the expense when sending the notification fails', async () => {
+      jest.spyOn(service, 'notifyAdminsForNewExpense').mockRejectedValue(new Error('sendgrid down'))
+
+      await expect(controller.create(organizer, createDto)).resolves.toEqual(expense)
+    })
+
+    it('sends the expense-created email with campaign and expense details', async () => {
+      jest.spyOn(service['configService'], 'get').mockImplementation(
+        (key: string) =>
+          ({
+            'mail.billingAdminEmail': 'billing@example.com',
+            APP_ENV: 'production',
+            APP_URL: 'https://podkrepi.bg',
+          }[key]),
+      )
+      prismaMock.vault.findFirst.mockResolvedValue({
+        campaign: { title: 'Campaign title', slug: 'campaign-slug' },
+      } as never)
+
+      await service.notifyAdminsForNewExpense(expense)
+
+      expect(emailServiceMock.sendFromTemplate).toHaveBeenCalledTimes(1)
+      const [mail, recipient] = emailServiceMock.sendFromTemplate.mock.calls[0]
+      expect(mail).toBeInstanceOf(ExpenseCreatedEmailDto)
+      expect(mail.context).toEqual({
+        campaignName: 'Campaign title',
+        campaignLink: 'https://podkrepi.bg/campaigns/campaign-slug',
+        expenseLink: `https://podkrepi.bg/admin/expenses/${expense.id}`,
+        expenseType: expense.type,
+        amount: '1.50',
+        currency: expense.currency,
+        description: expense.description,
+      })
+      expect(recipient).toEqual({ to: ['billing@example.com'] })
+    })
+
+    it('skips the email when no billing admin address is configured', async () => {
+      jest.spyOn(service['configService'], 'get').mockReturnValue('')
+
+      await service.notifyAdminsForNewExpense(expense)
+
+      expect(emailServiceMock.sendFromTemplate).not.toHaveBeenCalled()
     })
   })
 })

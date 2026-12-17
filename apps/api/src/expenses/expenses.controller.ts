@@ -45,7 +45,16 @@ export class ExpensesController {
     @Body() createExpenseDto: CreateExpenseDto,
   ) {
     await this.verifyCampaignOwnership(user, createExpenseDto.vaultId)
-    return this.expensesService.createExpense(createExpenseDto)
+    const expense = await this.expensesService.createExpense(createExpenseDto)
+
+    // Expenses created by organizers need admin approval - notify in the background
+    if (!isAdmin(user)) {
+      this.expensesService
+        .notifyAdminsForNewExpense(expense)
+        .catch((e) => Logger.warn('Failed to send new expense notification: ' + e))
+    }
+
+    return expense
   }
 
   @Public()
