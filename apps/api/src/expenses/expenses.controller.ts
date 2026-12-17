@@ -10,8 +10,10 @@ import {
   StreamableFile,
   NotFoundException,
   UnauthorizedException,
+  ForbiddenException,
   Logger,
 } from '@nestjs/common'
+import { ExpenseStatus } from '@prisma/client'
 
 import { AuthenticatedUser, Public, RoleMatchingMode, Roles } from 'nest-keycloak-connect'
 import { RealmViewSupporters, ViewSupporters } from '@podkrepi-bg/podkrepi-types'
@@ -45,7 +47,23 @@ export class ExpensesController {
     @Body() createExpenseDto: CreateExpenseDto,
   ) {
     await this.verifyCampaignOwnership(user, createExpenseDto.vaultId)
-    return this.expensesService.createExpense(createExpenseDto)
+
+    // Only admins may create already-approved expenses or set the approver
+    if (!isAdmin(user)) {
+      createExpenseDto.status = ExpenseStatus.pending
+      delete createExpenseDto.approvedById
+    }
+
+    const expense = await this.expensesService.createExpense(createExpenseDto)
+
+    // Expenses created by organizers need admin approval - notify in the background
+    if (!isAdmin(user)) {
+      this.expensesService
+        .notifyAdminsForNewExpense(expense)
+        .catch((e) => Logger.warn('Failed to send new expense notification: ' + e))
+    }
+
+    return expense
   }
 
   @Public()
@@ -60,13 +78,27 @@ export class ExpensesController {
     @Param('id') id: string,
     @Body() data: UpdateExpenseDto,
   ) {
-    await this.verifyCampaignOwnership(user, data.vaultId || '0')
+    // Check ownership against the vault the expense actually belongs to, not the one in the body
+    await this.verifyExpenseOwnership(user, id)
+
+    // Only admins may change the status (approve/cancel) or set the approver
+    if (!isAdmin(user)) {
+      delete data.status
+      delete data.approvedById
+    }
 
     return this.expensesService.update(id, data)
   }
 
   @Delete(':id')
-  remove(@Param('id') id: string) {
+  async remove(@AuthenticatedUser() user: KeycloakTokenParsed, @Param('id') id: string) {
+    const expense = await this.verifyExpenseOwnership(user, id)
+
+    // Finalized expenses already moved money in the vault - only admins may delete them
+    if (!isAdmin(user) && expense.status !== ExpenseStatus.pending) {
+      throw new ForbiddenException('Only pending expenses can be deleted.')
+    }
+
     return this.expensesService.remove(id)
   }
 
@@ -91,6 +123,7 @@ export class ExpensesController {
     @UploadedFiles() files: Express.Multer.File[],
     @AuthenticatedUser() user: KeycloakTokenParsed,
   ) {
+    await this.verifyExpenseOwnership(user, expenseId)
     const uploaderId = await this.expensesService.findUploaderId(user.sub)
 
     return this.expensesService.uploadFiles(expenseId, files, uploaderId)
@@ -117,8 +150,24 @@ export class ExpensesController {
   }
 
   @Delete('file/:fileId')
-  removeFile(@Param('fileId') fileId: string) {
+  async removeFile(
+    @AuthenticatedUser() user: KeycloakTokenParsed,
+    @Param('fileId') fileId: string,
+  ) {
+    const expenseId = await this.expensesService.findExpenseIdByFileId(fileId)
+    await this.verifyExpenseOwnership(user, expenseId)
+
     return this.expensesService.removeFile(fileId)
+  }
+
+  /**
+   * Loads the expense and verifies the user is an admin or the organizer
+   * of the campaign that owns the expense's vault.
+   */
+  private async verifyExpenseOwnership(user: KeycloakTokenParsed, expenseId: string) {
+    const expense = await this.expensesService.findExpenseOrThrow(expenseId)
+    await this.verifyCampaignOwnership(user, expense.vaultId)
+    return expense
   }
 
   private async verifyCampaignOwnership(user: KeycloakTokenParsed, vaultId: string) {

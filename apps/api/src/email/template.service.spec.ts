@@ -1,4 +1,7 @@
-import { CreateCampaignApplicationOrganizerEmailDto } from './template.interface'
+import {
+  CreateCampaignApplicationOrganizerEmailDto,
+  ExpenseCreatedEmailDto,
+} from './template.interface'
 import { TemplateServiceSpecAdapter } from './template.service.spec-adapter'
 
 describe('Template service', () => {
@@ -243,5 +246,26 @@ describe('Template service', () => {
     `)
     /* eslint-enable */
     // prettier-ignore-start
+  })
+
+  it('should render the expense created email template and escape user input', async () => {
+    const t = new ExpenseCreatedEmailDto({
+      campaignName: 'Campaign title',
+      campaignLink: 'https://podkrepi.bg/campaigns/slug',
+      expenseLink: 'https://podkrepi.bg/admin/expenses/123',
+      expenseType: 'medical',
+      amount: '12.50',
+      currency: 'EUR',
+      description: '<script>alert(1)</script>',
+    })
+
+    const rendered = await s.getTemplate(t)
+
+    expect(rendered.metadata.subject).toBe('Нов разход по кампания е качен за одобрение')
+    expect(rendered.html).toContain('https://podkrepi.bg/admin/expenses/123')
+    expect(rendered.html).toContain('12.50 EUR')
+    expect(rendered.html).toContain('Campaign title')
+    expect(rendered.html).not.toContain('<script>alert(1)</script>')
+    expect(rendered.html).toContain('&lt;script&gt;')
   })
 })
