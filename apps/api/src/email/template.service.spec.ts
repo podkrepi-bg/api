@@ -279,9 +279,12 @@ describe('Template service', () => {
         campaignCompleted: true,
       }),
     )
+    // The template wraps long sentences across lines; collapse whitespace so
+    // phrases match the way they render.
+    const html = rendered.html.replace(/\s+/g, ' ')
     expect(rendered.metadata.subject).toBe('Отхвърлено IRIS плащане')
-    expect(rendered.html).toContain('pay-1')
-    expect(rendered.html).toContain('извадена от баланса')
-    expect(rendered.html).toContain('маркирана като завършена')
+    expect(html).toContain('pay-1')
+    expect(html).toContain('извадена от баланса')
+    expect(html).toContain('маркирана като завършена')
   })
 })
