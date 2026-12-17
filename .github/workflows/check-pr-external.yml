@@ -116,6 +116,7 @@ jobs:
     uses: ./.github/workflows/security-checks.yml
     with:
       ref: ${{ github.event.workflow_run.head_sha }}
+      untrusted: true
     secrets:
       MONDOO_SECRET: ${{ secrets.MONDOO_SECRET }}
 
