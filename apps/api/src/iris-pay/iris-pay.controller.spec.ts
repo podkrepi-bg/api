@@ -78,6 +78,18 @@ describe('IrisPayController', () => {
       })
     })
 
+    it('reports pending_approval to the frontend as waiting', async () => {
+      mockIrisPayService.finalizePayment.mockResolvedValue({
+        status: PaymentStatus.pending_approval,
+        donationId: 'don-1',
+        reason: '',
+      })
+
+      const result = await controller.finalize(reqWithSession, res)
+
+      expect(result).toEqual({ status: PaymentStatus.waiting, donationId: 'don-1', reason: '' })
+    })
+
     it('throws 404 and clears session when JWT has no paymentId', async () => {
       const req = { paymentSession: {} } as unknown as any
       await expect(controller.finalize(req, res)).rejects.toBeInstanceOf(NotFoundException)

@@ -469,6 +469,7 @@ model Payment {
   affiliate          Affiliate?      @relation(fields: [affiliateId], references: [id])
   donations          Donation[]
 
+  @@index([status])
   @@map("payments")
 }
 
@@ -842,6 +843,7 @@ enum PaymentStatus {
   deleted
   refund
   paymentRequested
+  pending_approval
 
   @@map("payment_status")
 }

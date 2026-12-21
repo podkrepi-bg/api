@@ -7,6 +7,8 @@ const changeable: PaymentStatus[] = [
   PaymentStatus.waiting,
   PaymentStatus.declined,
   PaymentStatus.guaranteed,
+  // IRIS reported CONFIRMED but the payer's bank can still reject it; see IrisPayService
+  PaymentStatus.pending_approval,
 ]
 const final: PaymentStatus[] = [
   PaymentStatus.succeeded,

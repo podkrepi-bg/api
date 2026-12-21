@@ -11,7 +11,7 @@ import {
 import { createHmac, randomUUID, timingSafeEqual } from 'crypto'
 import { IRISCreateCheckoutSessionDto } from './dto/create-iris-pay.dto'
 
-import { IrisHookHash } from './entities/iris-pay.types'
+import { IrisHookHash, PayeBank } from './entities/iris-pay.types'
 import { IrisPayApiClient } from './iris-pay-api-client'
 import { ConfigService } from '@nestjs/config'
 import axios from 'axios'
@@ -20,9 +20,33 @@ import { PrismaService } from '../prisma/prisma.service'
 import { CampaignService } from '../campaign/campaign.service'
 import { DonationsService } from '../donations/donations.service'
 import { FinishPaymentDto } from './dto/finish-payment.dto'
-import { PaymentProvider, PaymentStatus, PaymentType, Prisma } from '@prisma/client'
+import { CampaignState, PaymentProvider, PaymentStatus, PaymentType, Prisma } from '@prisma/client'
 import { PaymentData } from '../donations/helpers/payment-intent-helpers'
 import { isFinal } from '../donations/helpers/donation-status-updates'
+import { VaultService } from '../vault/vault.service'
+import { EmailService } from '../email/email.service'
+import {
+  IrisPaymentFailedEmailDto,
+  IrisPaymentFailedInternalEmailDto,
+} from '../email/template.interface'
+
+// First key of the two-key advisory lock taken per IRIS payment, so these
+// locks can't collide with advisory locks taken elsewhere.
+const IRIS_PAYMENT_LOCK_NAMESPACE = 4747
+
+type IrisDonationMetadata = {
+  payerName?: string
+  payerIban?: string
+  payerBank?: PayeBank
+  payeeName?: string
+  payeeIban?: string
+  payeeBank?: PayeBank
+  reasonForFail?: string
+  irisTransactionId?: string
+  verifiedAt?: string
+  // When IRIS first reported CONFIRMED; the settle timer starts here
+  confirmedAt?: string
+}
 
 export interface FinalizeResult {
   status: PaymentStatus
@@ -33,14 +57,19 @@ export interface FinalizeResult {
 @Injectable()
 export class IrisPayService {
   private readonly irisWebhookSecret: string
+  private readonly settleMinutes: number
   constructor(
     private config: ConfigService,
     private irisApi: IrisPayApiClient,
     private prismaService: PrismaService,
     private campaignService: CampaignService,
     private donationsService: DonationsService,
+    private vaultService: VaultService,
+    private emailService: EmailService,
   ) {
     this.irisWebhookSecret = this.config.get<string>('iris.irisWebhookSecret', '')
+    const settleMinutes = Number(this.config.get<number>('iris.settleMinutes', 5))
+    this.settleMinutes = Number.isFinite(settleMinutes) && settleMinutes >= 0 ? settleMinutes : 5
   }
 
   // Signs a paymentId so the value we hand to IRIS (and that IRIS echoes back
@@ -233,8 +262,36 @@ export class IrisPayService {
     }
   }
 
-  async finalizePayment(paymentId: string): Promise<FinalizeResult> {
-    const payment = await this.prismaService.payment.findUnique({
+  // Serialises every status change of one IRIS payment across both API
+  // instances. The webhook, the frontend's /finalize call and the cron jobs can
+  // all touch the same payment at the same moment; holding a Postgres
+  // transaction-scoped advisory lock keyed on the paymentId makes them run one
+  // after another, so each re-reads the latest state and side effects (vault
+  // changes, emails) happen exactly once. The lock is released automatically
+  // when the transaction ends, including when the instance dies.
+  private async withPaymentLock<T>(paymentId: string, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await this.prismaService.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(${IRIS_PAYMENT_LOCK_NAMESPACE}::int, hashtext(${paymentId}::text))) AS payment_lock`
+          return fn()
+        },
+        { maxWait: 10_000, timeout: 60_000 },
+      )
+    } catch (error) {
+      // P2028: could not start or finish the lock transaction in time. Report
+      // it as "try again later" so /finalize keeps the session and the
+      // frontend falls back to its pending state.
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028') {
+        Logger.warn(`IRIS payment lock timed out for paymentId=${paymentId}`)
+        throw new ServiceUnavailableException('payment_busy')
+      }
+      throw error
+    }
+  }
+
+  private findPaymentForUpdate(paymentId: string) {
+    return this.prismaService.payment.findUnique({
       where: { id: paymentId },
       include: {
         donations: {
@@ -245,41 +302,53 @@ export class IrisPayService {
         },
       },
     })
+  }
+
+  /**
+   * Asks IRIS for the payment's status and moves it along:
+   *
+   * - CONFIRMED → `pending_approval`. The payer's bank can still reject it, so
+   *   the vault is not touched yet. We remember when IRIS first said CONFIRMED.
+   * - CONFIRMED for at least `iris.settleMinutes` → `succeeded` (vault is
+   *   incremented and the websocket event sent by `updateDonationPayment`).
+   * - FAILED → `declined`; the donor and the billing admin are emailed.
+   *
+   * Called by the webhook, the frontend's /finalize and the every-minute cron
+   * job for payments still in `pending_approval`.
+   */
+  async finalizePayment(paymentId: string): Promise<FinalizeResult> {
+    return this.withPaymentLock(paymentId, () => this.finalizePaymentLocked(paymentId))
+  }
+
+  private async finalizePaymentLocked(paymentId: string): Promise<FinalizeResult> {
+    const payment = await this.findPaymentForUpdate(paymentId)
 
     if (!payment || payment.donations.length === 0) {
       throw new NotFoundException('unknown_payment')
     }
 
     const donation = payment.donations[0]
+    const previousIris = this.extractIrisMetadata(donation.metadata)
 
     // Idempotency: once the payment is in a final state (see the repo's
     // central status policy in `donation-status-updates.ts`), re-polling IRIS
     // and re-writing would repeat work — `shouldAllowStatusChange` inside
     // `updateDonationPayment` would reject the write anyway. Short-circuit
     // before the external call so webhook replays and duplicate /finalize
-    // calls are cheap.
+    // calls are cheap. Late bank rejections of `succeeded` payments are
+    // handled separately by `recheckSettledPayment`.
     if (isFinal(payment.status)) {
       return {
         status: payment.status,
         donationId: donation.id,
-        reason: this.extractIrisReasonForFail(donation.metadata),
+        reason: previousIris?.reasonForFail,
       }
     }
 
     const hookHash = payment.extPaymentIntentId
     const campaign = donation.targetVault.campaign
 
-    let irisResult: IrisHookHash
-    try {
-      irisResult = await this.verifyPayment({ hookHash })
-    } catch (error) {
-      Logger.warn(`IRIS verifyPayment failed for paymentId=${paymentId}: ${error}`)
-      throw new ServiceUnavailableException('iris_unavailable')
-    }
-
-    if (!irisResult) {
-      throw new ServiceUnavailableException('iris_unavailable')
-    }
+    const irisResult = await this.fetchIrisStatus(paymentId, hookHash)
 
     if (
       irisResult.currency &&
@@ -299,7 +368,17 @@ export class IrisPayService {
       )
     }
 
-    const status = this.mapStatusToPaymentStatus(irisResult.status)
+    const irisStatus = this.mapStatusToPaymentStatus(irisResult.status)
+    // Written the first time IRIS says CONFIRMED and never overwritten while it
+    // keeps saying so; dropped if IRIS reports anything else in between.
+    const confirmedAt =
+      irisStatus === PaymentStatus.pending_approval
+        ? previousIris?.confirmedAt ?? new Date().toISOString()
+        : undefined
+    const status =
+      irisStatus === PaymentStatus.pending_approval && this.hasSettled(confirmedAt)
+        ? PaymentStatus.succeeded
+        : irisStatus
 
     const paymentData: PaymentData = {
       paymentIntentId: hookHash,
@@ -315,7 +394,23 @@ export class IrisPayService {
 
     const updated = await this.donationsService.updateDonationPayment(campaign, paymentData, status)
 
-    await this.storeIrisMetadata(donation.id, irisResult)
+    await this.storeIrisMetadata(donation.id, irisResult, donation.metadata, confirmedAt)
+
+    if (status === PaymentStatus.declined && payment.status !== PaymentStatus.declined && updated) {
+      await this.notifyPaymentFailed({
+        paymentId: payment.id,
+        donationId: donation.id,
+        hookHash,
+        amount: irisAmount,
+        currency: campaign.currency,
+        campaignName: campaign.title,
+        campaignCompleted: campaign.state === CampaignState.complete,
+        billingName: payment.billingName,
+        billingEmail: payment.billingEmail,
+        reason: irisResult.reasonForFail,
+        lateReversal: false,
+      })
+    }
 
     return {
       status,
@@ -324,39 +419,215 @@ export class IrisPayService {
     }
   }
 
-  // Reads the most recent `reasonForFail` we persisted for this donation.
-  // Used on the final-state idempotency short-circuit so the client gets
-  // the same `reason` it would have received from a full finalize call.
-  private extractIrisReasonForFail(
-    metadata: { extraData: Prisma.JsonValue } | null,
-  ): string | undefined {
-    const extra = metadata?.extraData as { iris?: { reasonForFail?: string } } | null | undefined
-    return extra?.iris?.reasonForFail
+  /**
+   * Safety net for a bank rejecting a payment after we already counted it.
+   * Re-asks IRIS about a `succeeded` IRIS payment; if IRIS now says FAILED the
+   * payment becomes `declined`, the vault is decremented and the donor and
+   * billing admin are emailed. Any other answer leaves the payment untouched.
+   *
+   * Called by the hourly cron job for payments settled in the last
+   * `iris.lateCheckHours` hours. Returns the payment's status afterwards.
+   */
+  async recheckSettledPayment(paymentId: string): Promise<PaymentStatus | undefined> {
+    return this.withPaymentLock(paymentId, async () => {
+      const payment = await this.findPaymentForUpdate(paymentId)
+      if (
+        !payment ||
+        payment.donations.length === 0 ||
+        payment.provider !== PaymentProvider.irispay ||
+        payment.status !== PaymentStatus.succeeded
+      ) {
+        return payment?.status
+      }
+
+      const donation = payment.donations[0]
+      const campaign = donation.targetVault.campaign
+      const irisResult = await this.fetchIrisStatus(paymentId, payment.extPaymentIntentId)
+
+      if (this.mapStatusToPaymentStatus(irisResult.status) !== PaymentStatus.declined) {
+        return payment.status
+      }
+
+      let reversed: boolean
+      try {
+        reversed = await this.prismaService.$transaction(async (tx) => {
+          // Conditional write: only the caller that still sees `succeeded`
+          // reverses it, so the vault can never be decremented twice.
+          const { count } = await tx.payment.updateMany({
+            where: { id: payment.id, status: PaymentStatus.succeeded },
+            data: { status: PaymentStatus.declined },
+          })
+          if (count !== 1) return false
+          await this.vaultService.decrementVaultAmount(donation.targetVaultId, payment.amount, tx)
+          return true
+        })
+      } catch (error) {
+        Logger.error(
+          `Failed to reverse late-rejected IRIS payment paymentId=${paymentId}; manual action required: ${error}`,
+        )
+        throw error
+      }
+
+      if (!reversed) {
+        return PaymentStatus.declined
+      }
+
+      Logger.error(
+        `IRIS payment rejected by the bank after it was counted as succeeded: paymentId=${paymentId} amount=${payment.amount} vault=${donation.targetVaultId} reason=${irisResult.reasonForFail}`,
+      )
+
+      await this.storeIrisMetadata(
+        donation.id,
+        irisResult,
+        donation.metadata,
+        this.extractIrisMetadata(donation.metadata)?.confirmedAt,
+      )
+
+      await this.notifyPaymentFailed({
+        paymentId: payment.id,
+        donationId: donation.id,
+        hookHash: payment.extPaymentIntentId,
+        amount: payment.amount,
+        currency: campaign.currency,
+        campaignName: campaign.title,
+        campaignCompleted: campaign.state === CampaignState.complete,
+        billingName: payment.billingName,
+        billingEmail: payment.billingEmail,
+        reason: irisResult.reasonForFail,
+        lateReversal: true,
+      })
+
+      return PaymentStatus.declined
+    })
   }
 
-  private async storeIrisMetadata(donationId: string, irisResult: IrisHookHash): Promise<void> {
-    const irisExtra = {
-      iris: {
-        payerName: irisResult.payerName,
-        payerIban: irisResult.payerIban,
-        payerBank: irisResult.payerBank,
-        payeeName: irisResult.payeeName,
-        payeeIban: irisResult.payeeIban,
-        payeeBank: irisResult.payeeBank,
-        reasonForFail: irisResult.reasonForFail,
-        irisTransactionId: irisResult.id,
-        verifiedAt: new Date().toISOString(),
-      },
+  private async fetchIrisStatus(paymentId: string, hookHash: string): Promise<IrisHookHash> {
+    let irisResult: IrisHookHash
+    try {
+      irisResult = await this.verifyPayment({ hookHash })
+    } catch (error) {
+      Logger.warn(`IRIS verifyPayment failed for paymentId=${paymentId}: ${error}`)
+      throw new ServiceUnavailableException('iris_unavailable')
     }
+
+    if (!irisResult) {
+      throw new ServiceUnavailableException('iris_unavailable')
+    }
+    return irisResult
+  }
+
+  private hasSettled(confirmedAt: string | undefined): boolean {
+    if (!confirmedAt) return false
+    const confirmedMs = Date.parse(confirmedAt)
+    if (Number.isNaN(confirmedMs)) return false
+    return Date.now() - confirmedMs >= this.settleMinutes * 60 * 1000
+  }
+
+  private async notifyPaymentFailed(info: {
+    paymentId: string
+    donationId: string
+    hookHash: string
+    amount: number
+    currency: string
+    campaignName: string
+    campaignCompleted: boolean
+    billingName: string | null
+    billingEmail: string | null
+    reason?: string
+    lateReversal: boolean
+  }): Promise<void> {
+    const amount = (info.amount / 100).toFixed(2)
+    const currency = info.currency.toUpperCase()
+    const reason = info.reason || undefined
+
+    if (info.billingEmail) {
+      try {
+        const mail = new IrisPaymentFailedEmailDto({
+          campaignName: info.campaignName,
+          amount,
+          currency,
+          reason,
+        })
+        await this.emailService.sendFromTemplate(
+          mail,
+          { to: [info.billingEmail] },
+          // Transactional: the donor must learn the payment failed even if they unsubscribed
+          { bypassUnsubscribeManagement: { enable: true } },
+        )
+      } catch (error) {
+        Logger.error(
+          `Failed to email donor about rejected IRIS payment paymentId=${info.paymentId}: ${error}`,
+        )
+      }
+    } else {
+      Logger.warn(`Rejected IRIS payment paymentId=${info.paymentId} has no billing email`)
+    }
+
+    const billingAdminEmail = this.config.get<string>('mail.billingAdminEmail', '')
+    if (!billingAdminEmail) {
+      Logger.warn('BILLING_ADMIN_MAIL is not set; skipping admin alert for rejected IRIS payment')
+      return
+    }
+    try {
+      const mail = new IrisPaymentFailedInternalEmailDto({
+        campaignName: info.campaignName,
+        amount,
+        currency,
+        reason,
+        paymentId: info.paymentId,
+        donationId: info.donationId,
+        hookHash: info.hookHash,
+        billingName: info.billingName ?? undefined,
+        billingEmail: info.billingEmail ?? undefined,
+        lateReversal: info.lateReversal,
+        campaignCompleted: info.campaignCompleted,
+      })
+      await this.emailService.sendFromTemplate(mail, { to: [billingAdminEmail] })
+    } catch (error) {
+      Logger.error(
+        `Failed to email billing admin about rejected IRIS payment paymentId=${info.paymentId}: ${error}`,
+      )
+    }
+  }
+
+  private extractIrisMetadata(
+    metadata: { extraData: Prisma.JsonValue } | null,
+  ): IrisDonationMetadata | undefined {
+    const extra = metadata?.extraData as { iris?: IrisDonationMetadata } | null | undefined
+    return extra?.iris
+  }
+
+  private async storeIrisMetadata(
+    donationId: string,
+    irisResult: IrisHookHash,
+    existing: { extraData: Prisma.JsonValue } | null,
+    confirmedAt: string | undefined,
+  ): Promise<void> {
+    const iris: IrisDonationMetadata = {
+      payerName: irisResult.payerName,
+      payerIban: irisResult.payerIban,
+      payerBank: irisResult.payerBank,
+      payeeName: irisResult.payeeName,
+      payeeIban: irisResult.payeeIban,
+      payeeBank: irisResult.payeeBank,
+      reasonForFail: irisResult.reasonForFail,
+      irisTransactionId: irisResult.id,
+      verifiedAt: new Date().toISOString(),
+      confirmedAt,
+    }
+    const existingExtra =
+      existing?.extraData &&
+      typeof existing.extraData === 'object' &&
+      !Array.isArray(existing.extraData)
+        ? (existing.extraData as Prisma.JsonObject)
+        : {}
+    const extraData = { ...existingExtra, iris } as unknown as Prisma.InputJsonValue
 
     try {
       await this.prismaService.donationMetadata.upsert({
         where: { donationId },
-        update: { extraData: irisExtra as unknown as Prisma.InputJsonValue },
-        create: {
-          donationId,
-          extraData: irisExtra as unknown as Prisma.InputJsonValue,
-        },
+        update: { extraData },
+        create: { donationId, extraData },
       })
     } catch (error) {
       Logger.warn(`Failed to persist IRIS metadata for donation=${donationId}: ${error}`)
@@ -424,7 +695,10 @@ export class IrisPayService {
   mapStatusToPaymentStatus(status: string): PaymentStatus {
     switch (status.toUpperCase()) {
       case 'CONFIRMED':
-        return PaymentStatus.succeeded
+        // Not final yet: the payer's bank can still reject a CONFIRMED payment.
+        // finalizePayment promotes it to succeeded once it has stayed CONFIRMED
+        // for iris.settleMinutes.
+        return PaymentStatus.pending_approval
       case 'FAILED':
         return PaymentStatus.declined
       case 'WAITING':

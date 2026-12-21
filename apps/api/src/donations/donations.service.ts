@@ -757,6 +757,12 @@ export class DonationsService {
       }
       return acc
     }, 0)
+    // pending_approval is internal to the IRIS flow; donors see it as waiting
+    for (const donation of donations) {
+      if (donation.payment.status === PaymentStatus.pending_approval) {
+        donation.payment.status = PaymentStatus.waiting
+      }
+    }
     return { donations, total }
   }
 

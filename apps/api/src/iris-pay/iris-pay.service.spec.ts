@@ -5,7 +5,20 @@ import { ConfigService } from '@nestjs/config'
 import { PrismaService } from '../prisma/prisma.service'
 import { CampaignService } from '../campaign/campaign.service'
 import { DonationsService } from '../donations/donations.service'
-import { PaymentStatus, PaymentProvider, Currency, DonationType } from '@prisma/client'
+import {
+  CampaignState,
+  PaymentStatus,
+  PaymentProvider,
+  Currency,
+  DonationType,
+  Prisma,
+} from '@prisma/client'
+import { VaultService } from '../vault/vault.service'
+import { EmailService } from '../email/email.service'
+import {
+  IrisPaymentFailedEmailDto,
+  IrisPaymentFailedInternalEmailDto,
+} from '../email/template.interface'
 import { FinishPaymentDto } from './dto/finish-payment.dto'
 import {
   BadRequestException,
@@ -22,6 +35,8 @@ describe('IrisPayService', () => {
   const mockConfigService = {
     get: jest.fn((key: string) => {
       if (key === 'APP_URL') return 'https://example.org'
+      if (key === 'iris.settleMinutes') return 5
+      if (key === 'mail.billingAdminEmail') return 'billing@example.org'
       return 'test-value'
     }),
   }
@@ -44,6 +59,20 @@ describe('IrisPayService', () => {
     vault: { findFirstOrThrow: jest.fn() },
   }
 
+  // Client handed to $transaction callbacks (payment lock + late reversal)
+  const mockTx = {
+    $queryRaw: jest.fn(),
+    payment: { updateMany: jest.fn() },
+  }
+
+  const mockVaultService = {
+    decrementVaultAmount: jest.fn(),
+  }
+
+  const mockEmailService = {
+    sendFromTemplate: jest.fn(),
+  }
+
   const mockCampaignService = {
     getCampaignById: jest.fn(),
     validateCampaign: jest.fn(),
@@ -62,8 +91,17 @@ describe('IrisPayService', () => {
         { provide: PrismaService, useValue: mockPrismaService },
         { provide: CampaignService, useValue: mockCampaignService },
         { provide: DonationsService, useValue: mockDonationsService },
+        { provide: VaultService, useValue: mockVaultService },
+        { provide: EmailService, useValue: mockEmailService },
       ],
     }).compile()
+
+    mockPrismaService.$transaction.mockImplementation((cb: (tx: typeof mockTx) => unknown) =>
+      cb(mockTx),
+    )
+    mockTx.$queryRaw.mockResolvedValue([{ '?column?': 1 }])
+    mockTx.payment.updateMany.mockResolvedValue({ count: 1 })
+    mockEmailService.sendFromTemplate.mockResolvedValue(undefined)
 
     service = module.get<IrisPayService>(IrisPayService)
     donationsService = module.get<DonationsService>(DonationsService)
@@ -261,7 +299,7 @@ describe('IrisPayService', () => {
 
   describe('mapStatusToPaymentStatus', () => {
     it.each([
-      ['CONFIRMED', PaymentStatus.succeeded],
+      ['CONFIRMED', PaymentStatus.pending_approval],
       ['FAILED', PaymentStatus.declined],
       ['WAITING', PaymentStatus.waiting],
       ['UNKNOWN', PaymentStatus.waiting],
@@ -273,11 +311,18 @@ describe('IrisPayService', () => {
   describe('finalizePayment', () => {
     const paymentId = '11111111-1111-1111-1111-111111111111'
     const hookHash = 'hook-abc'
-    const campaign = { id: 'camp-1', currency: Currency.BGN }
+    const campaign = {
+      id: 'camp-1',
+      currency: Currency.BGN,
+      title: 'Campaign 1',
+      state: CampaignState.active,
+    }
 
     const basePayment = {
       id: paymentId,
       extPaymentIntentId: hookHash,
+      status: PaymentStatus.initial,
+      provider: PaymentProvider.irispay,
       amount: 1000,
       billingName: 'John Doe',
       billingEmail: 'john@example.com',
@@ -286,6 +331,7 @@ describe('IrisPayService', () => {
           id: 'don-1',
           personId: 'person-1',
           type: DonationType.donation,
+          targetVaultId: 'vault-1',
           targetVault: { campaign },
           metadata: null,
         },
@@ -386,7 +432,7 @@ describe('IrisPayService', () => {
       expect(donationsService.updateDonationPayment).toHaveBeenCalledWith(
         campaign,
         expect.objectContaining({ netAmount: 1500, chargedAmount: 1500 }),
-        PaymentStatus.succeeded,
+        PaymentStatus.pending_approval,
       )
     })
 
@@ -405,10 +451,10 @@ describe('IrisPayService', () => {
           personId: 'person-1',
           type: DonationType.donation,
         },
-        PaymentStatus.succeeded,
+        PaymentStatus.pending_approval,
       )
       expect(result).toEqual({
-        status: PaymentStatus.succeeded,
+        status: PaymentStatus.pending_approval,
         donationId: 'don-1',
         reason: '',
       })
@@ -433,6 +479,243 @@ describe('IrisPayService', () => {
       await service.finalizePayment(paymentId)
       await service.finalizePayment(paymentId)
       expect(donationsService.updateDonationPayment).toHaveBeenCalledTimes(2)
+    })
+
+    describe('pending_approval lifecycle', () => {
+      const minutesAgo = (m: number) => new Date(Date.now() - m * 60 * 1000).toISOString()
+      const withConfirmedAt = (confirmedAt: string, status: PaymentStatus) => ({
+        ...basePayment,
+        status,
+        donations: [
+          {
+            ...basePayment.donations[0],
+            metadata: { extraData: { other: 'kept', iris: { confirmedAt } } },
+          },
+        ],
+      })
+      const storedIris = () =>
+        (mockPrismaService.donationMetadata.upsert.mock.calls[0][0] as any).update.extraData
+
+      it('runs inside the per-payment advisory lock', async () => {
+        await service.finalizePayment(paymentId)
+        expect(mockPrismaService.$transaction).toHaveBeenCalled()
+        expect(mockTx.$queryRaw).toHaveBeenCalledTimes(1)
+      })
+
+      it('turns a lock timeout into iris_unavailable-style 503', async () => {
+        mockPrismaService.$transaction.mockRejectedValueOnce(
+          new Prisma.PrismaClientKnownRequestError('timeout', {
+            code: 'P2028',
+            clientVersion: 'test',
+          }),
+        )
+        await expect(service.finalizePayment(paymentId)).rejects.toBeInstanceOf(
+          ServiceUnavailableException,
+        )
+      })
+
+      it('records confirmedAt the first time IRIS says CONFIRMED', async () => {
+        const result = await service.finalizePayment(paymentId)
+        expect(result.status).toBe(PaymentStatus.pending_approval)
+        expect(Date.parse(storedIris().iris.confirmedAt)).not.toBeNaN()
+        expect(mockVaultService.decrementVaultAmount).not.toHaveBeenCalled()
+        expect(mockEmailService.sendFromTemplate).not.toHaveBeenCalled()
+      })
+
+      it('re-checks IRIS for a pending_approval payment instead of short-circuiting', async () => {
+        mockPrismaService.payment.findUnique.mockResolvedValue(
+          withConfirmedAt(minutesAgo(1), PaymentStatus.pending_approval),
+        )
+        await service.finalizePayment(paymentId)
+        expect(mockIrisApi.getPaymentStatus).toHaveBeenCalledWith(hookHash)
+      })
+
+      it('keeps pending_approval and the original confirmedAt before the settle time', async () => {
+        const confirmedAt = minutesAgo(2)
+        mockPrismaService.payment.findUnique.mockResolvedValue(
+          withConfirmedAt(confirmedAt, PaymentStatus.pending_approval),
+        )
+        const result = await service.finalizePayment(paymentId)
+        expect(result.status).toBe(PaymentStatus.pending_approval)
+        expect(donationsService.updateDonationPayment).toHaveBeenCalledWith(
+          campaign,
+          expect.anything(),
+          PaymentStatus.pending_approval,
+        )
+        expect(storedIris().iris.confirmedAt).toBe(confirmedAt)
+        expect(storedIris().other).toBe('kept')
+      })
+
+      it('settles to succeeded once CONFIRMED has held for settleMinutes', async () => {
+        mockPrismaService.payment.findUnique.mockResolvedValue(
+          withConfirmedAt(minutesAgo(6), PaymentStatus.pending_approval),
+        )
+        const result = await service.finalizePayment(paymentId)
+        expect(result.status).toBe(PaymentStatus.succeeded)
+        expect(donationsService.updateDonationPayment).toHaveBeenCalledWith(
+          campaign,
+          expect.anything(),
+          PaymentStatus.succeeded,
+        )
+        expect(mockEmailService.sendFromTemplate).not.toHaveBeenCalled()
+      })
+
+      it('drops confirmedAt when IRIS stops saying CONFIRMED', async () => {
+        mockPrismaService.payment.findUnique.mockResolvedValue(
+          withConfirmedAt(minutesAgo(6), PaymentStatus.pending_approval),
+        )
+        mockIrisApi.getPaymentStatus.mockResolvedValue({ ...baseIrisResult, status: 'WAITING' })
+        const result = await service.finalizePayment(paymentId)
+        expect(result.status).toBe(PaymentStatus.waiting)
+        expect(storedIris().iris.confirmedAt).toBeUndefined()
+      })
+
+      it('declines a pending_approval payment on FAILED and emails donor and admin', async () => {
+        mockPrismaService.payment.findUnique.mockResolvedValue(
+          withConfirmedAt(minutesAgo(1), PaymentStatus.pending_approval),
+        )
+        mockIrisApi.getPaymentStatus.mockResolvedValue({
+          ...baseIrisResult,
+          status: 'FAILED',
+          reasonForFail: 'rejected by bank',
+        })
+        const result = await service.finalizePayment(paymentId)
+
+        expect(result).toEqual({
+          status: PaymentStatus.declined,
+          donationId: 'don-1',
+          reason: 'rejected by bank',
+        })
+        expect(donationsService.updateDonationPayment).toHaveBeenCalledWith(
+          campaign,
+          expect.anything(),
+          PaymentStatus.declined,
+        )
+        expect(mockVaultService.decrementVaultAmount).not.toHaveBeenCalled()
+        expect(mockEmailService.sendFromTemplate).toHaveBeenCalledTimes(2)
+
+        const [donorMail, donorTo, donorSettings] = mockEmailService.sendFromTemplate.mock.calls[0]
+        expect(donorMail).toBeInstanceOf(IrisPaymentFailedEmailDto)
+        expect(donorMail.context).toEqual({
+          campaignName: 'Campaign 1',
+          amount: '10.00',
+          currency: 'BGN',
+          reason: 'rejected by bank',
+        })
+        expect(donorTo).toEqual({ to: ['john@example.com'] })
+        expect(donorSettings).toEqual({ bypassUnsubscribeManagement: { enable: true } })
+
+        const [adminMail, adminTo] = mockEmailService.sendFromTemplate.mock.calls[1]
+        expect(adminMail).toBeInstanceOf(IrisPaymentFailedInternalEmailDto)
+        expect(adminMail.context).toEqual(
+          expect.objectContaining({ paymentId, donationId: 'don-1', lateReversal: false }),
+        )
+        expect(adminTo).toEqual({ to: ['billing@example.org'] })
+      })
+
+      it('does not email again when an already declined payment is polled', async () => {
+        mockPrismaService.payment.findUnique.mockResolvedValue({
+          ...basePayment,
+          status: PaymentStatus.declined,
+        })
+        mockIrisApi.getPaymentStatus.mockResolvedValue({ ...baseIrisResult, status: 'FAILED' })
+        await service.finalizePayment(paymentId)
+        expect(mockEmailService.sendFromTemplate).not.toHaveBeenCalled()
+      })
+
+      it('still returns the result when the failure email cannot be sent', async () => {
+        mockIrisApi.getPaymentStatus.mockResolvedValue({ ...baseIrisResult, status: 'FAILED' })
+        mockEmailService.sendFromTemplate.mockRejectedValue(new Error('smtp down'))
+        const result = await service.finalizePayment(paymentId)
+        expect(result.status).toBe(PaymentStatus.declined)
+      })
+    })
+
+    describe('recheckSettledPayment', () => {
+      const settledPayment = { ...basePayment, status: PaymentStatus.succeeded }
+
+      beforeEach(() => {
+        mockPrismaService.payment.findUnique.mockResolvedValue(settledPayment)
+      })
+
+      it('leaves a succeeded payment alone while IRIS still says CONFIRMED', async () => {
+        const status = await service.recheckSettledPayment(paymentId)
+        expect(status).toBe(PaymentStatus.succeeded)
+        expect(mockTx.payment.updateMany).not.toHaveBeenCalled()
+        expect(mockVaultService.decrementVaultAmount).not.toHaveBeenCalled()
+        expect(mockEmailService.sendFromTemplate).not.toHaveBeenCalled()
+      })
+
+      it('reverses a late bank rejection: declined, vault decremented, emails sent', async () => {
+        mockIrisApi.getPaymentStatus.mockResolvedValue({
+          ...baseIrisResult,
+          status: 'FAILED',
+          reasonForFail: 'late reject',
+        })
+        const status = await service.recheckSettledPayment(paymentId)
+
+        expect(status).toBe(PaymentStatus.declined)
+        expect(mockTx.payment.updateMany).toHaveBeenCalledWith({
+          where: { id: paymentId, status: PaymentStatus.succeeded },
+          data: { status: PaymentStatus.declined },
+        })
+        expect(mockVaultService.decrementVaultAmount).toHaveBeenCalledWith('vault-1', 1000, mockTx)
+        expect(mockEmailService.sendFromTemplate).toHaveBeenCalledTimes(2)
+        const adminMail = mockEmailService.sendFromTemplate.mock.calls[1][0]
+        expect(adminMail.context).toEqual(
+          expect.objectContaining({ lateReversal: true, campaignCompleted: false }),
+        )
+      })
+
+      it('flags a campaign that was already marked complete', async () => {
+        mockPrismaService.payment.findUnique.mockResolvedValue({
+          ...settledPayment,
+          donations: [
+            {
+              ...settledPayment.donations[0],
+              targetVault: { campaign: { ...campaign, state: CampaignState.complete } },
+            },
+          ],
+        })
+        mockIrisApi.getPaymentStatus.mockResolvedValue({ ...baseIrisResult, status: 'FAILED' })
+        await service.recheckSettledPayment(paymentId)
+        const adminMail = mockEmailService.sendFromTemplate.mock.calls[1][0]
+        expect(adminMail.context.campaignCompleted).toBe(true)
+      })
+
+      it('does nothing more when another caller already reversed it', async () => {
+        mockIrisApi.getPaymentStatus.mockResolvedValue({ ...baseIrisResult, status: 'FAILED' })
+        mockTx.payment.updateMany.mockResolvedValue({ count: 0 })
+        await service.recheckSettledPayment(paymentId)
+        expect(mockVaultService.decrementVaultAmount).not.toHaveBeenCalled()
+        expect(mockEmailService.sendFromTemplate).not.toHaveBeenCalled()
+      })
+
+      it('does not ask IRIS about payments that are not succeeded', async () => {
+        mockPrismaService.payment.findUnique.mockResolvedValue({
+          ...basePayment,
+          status: PaymentStatus.declined,
+        })
+        const status = await service.recheckSettledPayment(paymentId)
+        expect(status).toBe(PaymentStatus.declined)
+        expect(mockIrisApi.getPaymentStatus).not.toHaveBeenCalled()
+      })
+
+      it('does not touch non-IRIS payments', async () => {
+        mockPrismaService.payment.findUnique.mockResolvedValue({
+          ...settledPayment,
+          provider: PaymentProvider.stripe,
+        })
+        await service.recheckSettledPayment(paymentId)
+        expect(mockIrisApi.getPaymentStatus).not.toHaveBeenCalled()
+      })
+
+      it('propagates IRIS being unavailable so the cron logs and retries', async () => {
+        mockIrisApi.getPaymentStatus.mockRejectedValue(new Error('network'))
+        await expect(service.recheckSettledPayment(paymentId)).rejects.toBeInstanceOf(
+          ServiceUnavailableException,
+        )
+      })
     })
   })
 
@@ -476,7 +759,7 @@ describe('IrisPayService', () => {
           paymentProvider: PaymentProvider.irispay,
           personId: 'person-123',
         }),
-        PaymentStatus.succeeded,
+        PaymentStatus.pending_approval,
       )
       expect(result).toBe('donation-123')
     })
