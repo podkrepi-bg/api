@@ -18,6 +18,7 @@ export enum TemplateType {
   createCampaignApplicationAdmin = 'create-campaign-application-admin',
   createCampaignApplicationOrganizer = 'create-campaign-application-organizer',
   corporateActivation = 'corporate-activation',
+  expenseCreated = 'expense-created',
   irisPaymentFailed = 'iris-payment-failed',
   irisPaymentFailedInternal = 'iris-payment-failed-internal',
 }
@@ -105,6 +106,18 @@ export class CampaignNewsEditedEmailDto extends EmailTemplate<{
   campaignNewsTitle: string
 }> {
   name = TemplateType.campaignNewsEdited
+}
+
+export class ExpenseCreatedEmailDto extends EmailTemplate<{
+  campaignName: string
+  campaignLink: string
+  expenseLink: string
+  expenseType: string
+  amount: string
+  currency: string
+  description: string
+}> {
+  name = TemplateType.expenseCreated
 }
 
 export class RefundDonationEmailDto extends EmailTemplate<{
