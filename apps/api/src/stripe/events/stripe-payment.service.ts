@@ -147,8 +147,8 @@ export class StripePaymentService {
     await this.cancelSubscriptionsIfCompletedCampaign(metadata.campaignId)
 
     //and finally save the donation wish
-    if (result?.id && metadata?.wish) {
-      await this.campaignService.createDonationWish(metadata.wish, result.id, campaign.id)
+    if (result?.donationId && metadata?.wish) {
+      await this.campaignService.createDonationWish(metadata.wish, result.donationId, campaign.id)
     }
   }
 
@@ -491,10 +491,19 @@ export class StripePaymentService {
 
     const paymentData = getInvoiceData(invoice, charge, metadata)
 
-    await this.donationService.updateDonationPayment(campaign, paymentData, PaymentStatus.succeeded)
+    const result = await this.donationService.updateDonationPayment(
+      campaign,
+      paymentData,
+      PaymentStatus.succeeded,
+    )
 
     //updateDonationPayment will mark the campaign as completed if amount is reached
     await this.cancelSubscriptionsIfCompletedCampaign(metadata.campaignId)
+
+    // Renewal invoices carry the same subscription metadata as the first invoice.
+    if (invoice.billing_reason === 'subscription_create' && metadata.wish && result?.donationId) {
+      await this.campaignService.createDonationWish(metadata.wish, result.donationId, campaign.id)
+    }
   }
 
   //if the campaign is finished, we need to stop all active subscriptions

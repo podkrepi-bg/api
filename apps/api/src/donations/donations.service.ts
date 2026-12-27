@@ -868,7 +868,7 @@ export class DonationsService {
     campaign: Campaign,
     paymentData: PaymentData,
     newDonationStatus: PaymentStatus,
-  ): Promise<{ id: string; status: PaymentStatus } | undefined> {
+  ): Promise<{ id: string; donationId?: string; status: PaymentStatus } | undefined> {
     const campaignId = campaign.id
     Logger.debug('Update donation to status: ' + newDonationStatus, {
       campaignId,
@@ -882,26 +882,16 @@ export class DonationsService {
       // Find donation by extPaymentIntentId
       const existingDonation = await this.findExistingDonation(tx, paymentData)
 
-      //if missing create the donation with the incoming status
-      if (!existingDonation) {
-        const newDonation = await this.createIncomingDonation(
-          tx,
-          paymentData,
-          newDonationStatus,
-          campaign,
-        )
-        return { id: newDonation.id, status: newDonationStatus }
-      }
-      //donation exists, so check if it is safe to update it
-      else {
-        const updatedDonation = await this.updateDonationIfAllowed(
-          tx,
-          existingDonation,
-          newDonationStatus,
-          paymentData,
-        )
-        if (updatedDonation) {
-          return { id: updatedDonation.id, status: newDonationStatus }
+      const payment = existingDonation
+        ? await this.updateDonationIfAllowed(tx, existingDonation, newDonationStatus, paymentData)
+        : await this.createIncomingDonation(tx, paymentData, newDonationStatus, campaign)
+
+      if (payment) {
+        return {
+          id: payment.id,
+          // A single wish cannot be assigned unambiguously to a split payment.
+          donationId: payment.donations.length === 1 ? payment.donations[0].id : undefined,
+          status: newDonationStatus,
         }
       }
     }) //end of the transaction scope
