@@ -376,7 +376,11 @@ describe('StripePaymentService', () => {
             state: CampaignState.complete,
           },
         })
-        expect(mockedcreateDonationWish).toHaveBeenCalled()
+        expect(mockedcreateDonationWish).toHaveBeenCalledWith(
+          (mockChargeEventSucceeded.data.object as Stripe.Charge).metadata.wish,
+          mockPayment.donations[0].id,
+          mockedCampaign.id,
+        )
       })
   })
 
@@ -437,7 +441,11 @@ describe('StripePaymentService', () => {
         expect(prismaMock.payment.create).not.toHaveBeenCalled()
         expect(prismaMock.payment.update).toHaveBeenCalledOnce() //for the donation to succeeded
         expect(mockedIncrementVaultAmount).toHaveBeenCalled()
-        expect(mockedcreateDonationWish).toHaveBeenCalled()
+        expect(mockedcreateDonationWish).toHaveBeenCalledWith(
+          (mockChargeEventSucceeded.data.object as Stripe.Charge).metadata.wish,
+          mockPayment.donations[0].id,
+          mockedCampaign.id,
+        )
       })
   })
 
@@ -577,8 +585,18 @@ describe('StripePaymentService', () => {
       })
   })
 
-  it('should handle invoice.paid', () => {
-    const payloadString = JSON.stringify(mockInvoicePaidEvent, null, 2)
+  it.each([
+    { reason: 'subscription_create', wish: 'Good luck!', saveWish: true },
+    { reason: 'subscription_cycle', wish: 'Good luck!', saveWish: false },
+    { reason: 'subscription_create', wish: '', saveWish: false },
+  ] as const)('invoice.paid ($reason, "$wish")', ({ reason, wish, saveWish }) => {
+    const event = structuredClone(mockInvoicePaidEvent)
+    const invoice = event.data.object as Stripe.Invoice
+    const metadata = invoice.parent?.subscription_details?.metadata
+    if (!metadata) throw new Error('Missing subscription metadata in invoice fixture')
+    invoice.billing_reason = reason
+    metadata.wish = wish
+    const payloadString = JSON.stringify(event, null, 2)
 
     const header = stripe.webhooks.generateTestHeaderString({
       payload: payloadString,
@@ -586,14 +604,16 @@ describe('StripePaymentService', () => {
     })
 
     const campaignService = app.get<CampaignService>(CampaignService)
-    const vaultService = app.get<VaultService>(VaultService)
+    const createWish = jest
+      .spyOn(campaignService, 'createDonationWish')
+      .mockResolvedValue(undefined)
 
     const mockedCampaignById = jest
       .spyOn(campaignService, 'getCampaignById')
       .mockImplementation(() => Promise.resolve(mockedCampaign))
 
     jest.spyOn(stripeService, 'retrieveInvoice').mockResolvedValue({
-      ...(mockInvoicePaidEvent.data.object as Stripe.Invoice),
+      ...invoice,
       payments: {
         data: [
           {
@@ -612,10 +632,16 @@ describe('StripePaymentService', () => {
       .spyOn(stripeService, 'findChargeById')
       .mockResolvedValue(mockCharge)
 
-    const mockedUpdateDonationPayment = jest
-      .spyOn(donationService, 'updateDonationPayment')
-      .mockName('updateDonationPayment')
-      .mockResolvedValue('test-donation-id')
+    // Exercise the new-payment path with distinct payment and donation IDs.
+    const vault = {
+      id: mockPayment.donations[0].targetVaultId,
+      campaignId: mockedCampaign.id,
+    } as Vault
+    prismaMock.vault.findFirstOrThrow.mockResolvedValue(vault)
+    prismaMock.payment.findUnique.mockResolvedValue(null)
+    prismaMock.payment.create.mockResolvedValue({ ...mockPayment, status: PaymentStatus.succeeded })
+    jest.spyOn(prismaMock, '$transaction').mockImplementation((callback) => callback(prismaMock))
+    jest.spyOn(app.get(VaultService), 'incrementVaultAmount').mockResolvedValue(vault)
 
     return request(app.getHttpServer())
       .post(defaultStripeWebhookEndpoint)
@@ -624,12 +650,19 @@ describe('StripePaymentService', () => {
       .send(payloadString)
       .expect(201)
       .then(() => {
-        expect(mockedCampaignById).toHaveBeenCalledWith(
-          (mockInvoicePaidEvent.data.object as Stripe.Invoice).parent.subscription_details.metadata
-            .campaignId,
-        ) //campaignId from the Stripe Event
+        expect(mockedCampaignById).toHaveBeenCalledWith(metadata.campaignId)
         expect(mockedFindChargeById).toHaveBeenCalledWith(mockCharge.id)
-        expect(mockedUpdateDonationPayment).toHaveBeenCalled()
+        expect(prismaMock.payment.create).toHaveBeenCalledTimes(1)
+        if (saveWish) {
+          expect(createWish).toHaveBeenCalledTimes(1)
+          expect(createWish).toHaveBeenCalledWith(
+            wish,
+            mockPayment.donations[0].id,
+            mockedCampaign.id,
+          )
+        } else {
+          expect(createWish).not.toHaveBeenCalled()
+        }
       })
   })
 
@@ -688,7 +721,11 @@ describe('StripePaymentService', () => {
     const mockedUpdateDonationPayment = jest
       .spyOn(donationService, 'updateDonationPayment')
       .mockName('updateDonationPayment')
-      .mockResolvedValue('test-donation-id')
+      .mockResolvedValue({
+        id: mockPayment.id,
+        donationId: mockPayment.donations[0].id,
+        status: PaymentStatus.succeeded,
+      })
 
     return request(app.getHttpServer())
       .post(defaultStripeWebhookEndpoint)
