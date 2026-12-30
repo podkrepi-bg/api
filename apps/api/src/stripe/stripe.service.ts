@@ -95,6 +95,7 @@ export class StripeService {
   async findOrAttachPaymentMethod(
     paymentMethod: Stripe.PaymentMethod,
     customer: Stripe.Customer,
+    setupIntentId: string,
   ): Promise<Stripe.PaymentMethod> {
     const fingerprint = paymentMethod.card?.fingerprint
 
@@ -117,13 +118,12 @@ export class StripeService {
     }
 
     // No existing match found — attach the new payment method
-    const idempotencyKey = crypto.randomUUID()
     return await this.api.attachPaymentMethod(
       paymentMethod.id,
       {
         customer: customer.id,
       },
-      { idempotencyKey: `${idempotencyKey}--pm` },
+      { idempotencyKey: `${setupIntentId}--pm` },
     )
   }
 
@@ -136,10 +136,17 @@ export class StripeService {
     const name = paymentMethod.billing_details.name as string
     const metadata = setupIntent.metadata as Stripe.Metadata
 
-    const customer = await this.createCustomer(email, name, paymentMethod)
+    const customer = await this.createCustomer(email, name, paymentMethod, setupIntentId)
 
-    const activePaymentMethod = await this.findOrAttachPaymentMethod(paymentMethod, customer)
-    const idempotencyKey = crypto.randomUUID()
+    const previousPayments = await this.findPaymentIntentsBySetupIntent(customer.id, setupIntentId)
+    const existingPayment = previousPayments.find((pi) => this.isSamePayment(pi, metadata))
+    if (existingPayment) return existingPayment
+
+    const activePaymentMethod = await this.findOrAttachPaymentMethod(
+      paymentMethod,
+      customer,
+      setupIntentId,
+    )
 
     const paymentIntent = await this.api.createPaymentIntent(
       {
@@ -151,12 +158,82 @@ export class StripeService {
         confirm: true,
         metadata: {
           ...setupIntent.metadata,
+          setupIntentId,
         },
       },
-      { idempotencyKey: `${idempotencyKey}--pi` },
+      { idempotencyKey: this.attemptKey(setupIntentId, 'pi', previousPayments, metadata) },
     )
     return paymentIntent
   }
+
+  /**
+   * Payment intents already created from the given setup intent
+   */
+  private async findPaymentIntentsBySetupIntent(
+    customerId: string,
+    setupIntentId: string,
+  ): Promise<Stripe.PaymentIntent[]> {
+    const paymentIntents = await this.api.listPaymentIntents({ customer: customerId, limit: 100 })
+    return paymentIntents.data.filter((pi) => pi.metadata?.setupIntentId === setupIntentId)
+  }
+
+  /**
+   * Whether a payment intent already covers this donation, so a repeated request
+   * must return it instead of charging the donor again.
+   */
+  private isSamePayment(paymentIntent: Stripe.PaymentIntent, metadata: Stripe.Metadata): boolean {
+    switch (paymentIntent.status) {
+      case 'succeeded':
+      case 'processing':
+      case 'requires_capture':
+        return true
+      case 'requires_action':
+        // Not charged yet. If the donor changed the amount meanwhile, a new payment is needed
+        return (
+          paymentIntent.amount === Math.round(Number(metadata.amount)) &&
+          paymentIntent.currency.toLowerCase() === metadata.currency.toLowerCase()
+        )
+      default:
+        return false
+    }
+  }
+
+  /**
+   * Whether a previous payment is known to have ended without a charge (or was abandoned
+   * for another amount), so that the donor may try again.
+   * An intent without an error may still be processed by a concurrent request.
+   */
+  private isFinishedAttempt(
+    paymentIntent: Stripe.PaymentIntent,
+    metadata: Stripe.Metadata,
+  ): boolean {
+    switch (paymentIntent.status) {
+      case 'canceled':
+        return true
+      case 'requires_payment_method':
+        return Boolean(paymentIntent.last_payment_error)
+      case 'requires_action':
+        return !this.isSamePayment(paymentIntent, metadata)
+      default:
+        return false
+    }
+  }
+
+  /**
+   * Idempotency key which is the same for retries of one payment attempt, but changes after
+   * a failed attempt. Stripe replays the stored response of a key for at least 24 hours,
+   * declines included, and the donation form reuses the setup intent after a decline.
+   */
+  private attemptKey(
+    setupIntentId: string,
+    operation: string,
+    previousPayments: Stripe.PaymentIntent[],
+    metadata: Stripe.Metadata,
+  ): string {
+    const attempt = previousPayments.filter((pi) => this.isFinishedAttempt(pi, metadata)).length
+    return `${setupIntentId}--${operation}-${attempt}`
+  }
+
   /**
    * Create a setup intent for a donation
    * @param inputDto Payment intent create params
@@ -178,11 +255,56 @@ export class StripeService {
     const name = paymentMethod.billing_details.name as string
     const metadata = setupIntent.metadata as Stripe.Metadata
 
-    const customer = await this.createCustomer(email, name, paymentMethod)
-    const activePaymentMethod = await this.findOrAttachPaymentMethod(paymentMethod, customer)
+    const customer = await this.createCustomer(email, name, paymentMethod, setupIntentId)
 
-    const product = await this.createProduct(metadata.campaignId)
-    return await this.createSubscription(metadata, customer, product, activePaymentMethod)
+    const previousPayments = await this.findSubscriptionPaymentsBySetupIntent(
+      customer.id,
+      setupIntentId,
+    )
+    const existingPayment = previousPayments.find((pi) => this.isSamePayment(pi, metadata))
+    if (existingPayment) return existingPayment
+
+    const activePaymentMethod = await this.findOrAttachPaymentMethod(
+      paymentMethod,
+      customer,
+      setupIntentId,
+    )
+
+    const product = await this.createProduct(metadata.campaignId, setupIntentId)
+    return await this.createSubscription(
+      metadata,
+      customer,
+      product,
+      activePaymentMethod,
+      setupIntentId,
+      this.attemptKey(setupIntentId, 'subscription', previousPayments, metadata),
+    )
+  }
+
+  /**
+   * First payments of the subscriptions already created from the given setup intent
+   */
+  private async findSubscriptionPaymentsBySetupIntent(
+    customerId: string,
+    setupIntentId: string,
+  ): Promise<Stripe.PaymentIntent[]> {
+    const subscriptions = await this.api.listSubscriptions({
+      customer: customerId,
+      status: 'all',
+      limit: 100,
+    })
+    const matching = subscriptions.data.filter(
+      (subscription) => subscription.metadata?.setupIntentId === setupIntentId,
+    )
+    return await Promise.all(
+      matching.map(async ({ id }) =>
+        this.getSubscriptionPaymentIntent(
+          await this.api.retrieveSubscription(id, {
+            expand: ['latest_invoice.payments.data.payment'],
+          }),
+        ),
+      ),
+    )
   }
 
   /**
@@ -241,11 +363,15 @@ export class StripeService {
     }))
   }
 
-  async createCustomer(email: string, name: string, paymentMethod: Stripe.PaymentMethod) {
+  async createCustomer(
+    email: string,
+    name: string,
+    paymentMethod: Stripe.PaymentMethod,
+    setupIntentId: string,
+  ) {
     const customerLookup = await this.api.listCustomers({
       email,
     })
-    const idempotencyKey = crypto.randomUUID()
     const customer = customerLookup.data[0]
     //Customer not found. Create new onw
     if (!customer)
@@ -255,15 +381,14 @@ export class StripeService {
           name,
           payment_method: paymentMethod.id,
         },
-        { idempotencyKey: `${idempotencyKey}--customer` },
+        { idempotencyKey: `${setupIntentId}--customer` },
       )
 
     return customer
   }
 
-  async createProduct(campaignId: string): Promise<Stripe.Product> {
+  async createProduct(campaignId: string, setupIntentId: string): Promise<Stripe.Product> {
     const campaign = await this.campaignService.getCampaignById(campaignId)
-    const idempotencyKey = crypto.randomUUID()
     if (!campaign) throw new Error(`Campaign with id ${campaignId} not found`)
 
     const productLookup = await this.api.searchProducts({
@@ -279,7 +404,7 @@ export class StripeService {
           campaignId: campaign.id,
         },
       },
-      { idempotencyKey: `${idempotencyKey}--product` },
+      { idempotencyKey: `${setupIntentId}--product` },
     )
   }
   async createSubscription(
@@ -287,9 +412,9 @@ export class StripeService {
     customer: Stripe.Customer,
     product: Stripe.Product,
     paymentMethod: Stripe.PaymentMethod,
+    setupIntentId: string,
+    idempotencyKey: string,
   ) {
-    const idempotencyKey = crypto.randomUUID()
-
     const subscription = await this.api.createSubscription(
       {
         customer: customer.id,
@@ -309,14 +434,25 @@ export class StripeService {
           campaignId: metadata.campaignId,
           personId: metadata.personId,
           isAnonymous: metadata.isAnonymous,
+          setupIntentId,
         },
         // Stripe has a 4-level expansion limit. We expand to 4 levels:
         // 1. latest_invoice, 2. payments, 3. data, 4. payment
         // Then we'll access payment_intent without expansion (it will be a string ID)
         expand: ['latest_invoice.payments.data.payment'],
       },
-      { idempotencyKey: `${idempotencyKey}--subscription` },
+      { idempotencyKey },
     )
+    return await this.getSubscriptionPaymentIntent(subscription)
+  }
+
+  /**
+   * Payment intent of the latest invoice. Expects `latest_invoice.payments.data.payment`
+   * to be expanded on the subscription.
+   */
+  private async getSubscriptionPaymentIntent(
+    subscription: Stripe.Subscription,
+  ): Promise<Stripe.PaymentIntent> {
     // In API version 2025-03-31+, invoices have a 'payments' array instead of direct payment_intent field
     const invoice = subscription.latest_invoice as InvoiceWithPayments
 

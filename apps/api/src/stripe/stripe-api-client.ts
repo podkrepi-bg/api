@@ -77,6 +77,9 @@ export class StripeApiClient {
   ) {
     return this.stripe.paymentIntents.retrieve(id, params, options)
   }
+  listPaymentIntents(params?: Stripe.PaymentIntentListParams, options?: Stripe.RequestOptions) {
+    return this.stripe.paymentIntents.list(params, options)
+  }
 
   // PaymentMethods
   listPaymentMethods(params: Stripe.PaymentMethodListParams, options?: Stripe.RequestOptions) {

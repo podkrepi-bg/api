@@ -80,6 +80,7 @@ describe('StripeController', () => {
     apiMock.listCustomers.mockResolvedValue({ data: [{ id: 1 }] } as any)
     apiMock.listPaymentMethods.mockResolvedValue({ data: [] } as any)
     apiMock.attachPaymentMethod.mockResolvedValue({ id: 'pm_attached' } as any)
+    apiMock.listSubscriptions.mockResolvedValue({ data: [] } as any)
     apiMock.createSubscription.mockResolvedValue({
       id: 'sub_test123',
       latest_invoice: {

@@ -150,6 +150,170 @@ describe('StripeService', () => {
     expect(apiMock.cancelSubscription).toHaveBeenCalledWith('sub1')
   })
 
+  describe('setup intent retries', () => {
+    const setupIntentId = 'seti_1'
+    let metadata: Record<string, string>
+    // Minimal Stripe fake: honours idempotency keys and keeps what was created
+    let payments: any[]
+    let subscriptions: any[]
+    let responses: Map<string, { params: string; result: Promise<any> }>
+    let nextStatus: string
+
+    const idempotent = (create: (params: any) => any) => (params: any, options: any) => {
+      const key = options.idempotencyKey
+      const serialized = JSON.stringify(params)
+      const saved = responses.get(key)
+      if (saved) {
+        return saved.params === serialized
+          ? saved.result
+          : Promise.reject(new Error('idempotency_error'))
+      }
+      const result = Promise.resolve().then(() => create(params))
+      responses.set(key, { params: serialized, result })
+      return result
+    }
+
+    const newPayment = (amount: number, currency: string, piMetadata: any) => {
+      const declined = nextStatus === 'requires_payment_method'
+      const payment = {
+        id: `pi_${payments.length + 1}`,
+        amount,
+        currency: currency.toLowerCase(),
+        metadata: piMetadata,
+        status: nextStatus,
+        last_payment_error: declined ? { code: 'card_declined' } : null,
+      }
+      payments.push(payment)
+      return payment
+    }
+
+    beforeEach(() => {
+      metadata = { campaignId: 'campaign-1', amount: '1000', currency: 'EUR' }
+      payments = []
+      subscriptions = []
+      responses = new Map()
+      nextStatus = 'succeeded'
+      let created = 0
+
+      apiMock.retrieveSetupIntent.mockImplementation((async () => ({
+        id: setupIntentId,
+        metadata: { ...metadata },
+        payment_method: {
+          id: 'pm_1',
+          billing_details: { email: 'donor@podkrepi.bg', name: 'Donor' },
+          card: { fingerprint: 'fp_1' },
+        },
+      })) as any)
+      // The lookups never see the new objects, as with concurrent requests
+      apiMock.listCustomers.mockResolvedValue({ data: [] } as any)
+      apiMock.listPaymentMethods.mockResolvedValue({ data: [] } as any)
+      apiMock.searchProducts.mockResolvedValue({ data: [] } as any)
+      apiMock.createCustomer.mockImplementation(
+        idempotent(() => ({ id: `cus_${++created}` })) as any,
+      )
+      apiMock.createProduct.mockImplementation(
+        idempotent(() => ({ id: `prod_${++created}` })) as any,
+      )
+      const attach = idempotent((params) => ({ id: params.id }))
+      apiMock.attachPaymentMethod.mockImplementation(((id: string, params: any, options: any) =>
+        attach({ id, ...params }, options)) as any)
+      prismaMock.campaign.findFirst.mockResolvedValue({ id: 'campaign-1', title: 'C' } as any)
+
+      apiMock.listPaymentIntents.mockImplementation((async () => ({ data: [...payments] })) as any)
+      apiMock.retrievePaymentIntent.mockImplementation((async (id: string) =>
+        payments.find((pi) => pi.id === id)) as any)
+      apiMock.createPaymentIntent.mockImplementation(
+        idempotent((params) => {
+          const payment = newPayment(params.amount, params.currency, params.metadata)
+          if (payment.last_payment_error) throw new Error('card_declined')
+          return { ...payment }
+        }) as any,
+      )
+      apiMock.listSubscriptions.mockImplementation((async () => ({
+        data: [...subscriptions],
+      })) as any)
+      apiMock.retrieveSubscription.mockImplementation((async (id: string) =>
+        subscriptions.find((sub) => sub.id === id)) as any)
+      apiMock.createSubscription.mockImplementation(
+        idempotent((params) => {
+          const price = params.items[0].price_data
+          const payment = newPayment(price.unit_amount, price.currency, {})
+          const subscription = {
+            id: `sub_${subscriptions.length + 1}`,
+            metadata: params.metadata,
+            latest_invoice: { payments: { data: [{ payment: { payment_intent: payment.id } }] } },
+          }
+          subscriptions.push(subscription)
+          return subscription
+        }) as any,
+      )
+    })
+
+    describe.each(['setupIntentToPaymentIntent', 'setupIntentToSubscription'] as const)(
+      '%s',
+      (method) => {
+        const donate = async () => (await service[method](setupIntentId)) as any
+
+        it('should charge once when the request is repeated', async () => {
+          const first = await donate()
+          const second = await donate()
+
+          expect(second.id).toBe(first.id)
+          expect(payments).toHaveLength(1)
+        })
+
+        it('should charge once when requests are concurrent', async () => {
+          const [first, second] = await Promise.all([donate(), donate()])
+
+          expect(second.id).toBe(first.id)
+          expect(payments).toHaveLength(1)
+        })
+
+        it('should charge once when Stripe no longer remembers the idempotency key', async () => {
+          await donate()
+          responses.clear()
+          await donate()
+
+          expect(payments).toHaveLength(1)
+        })
+
+        it('should not charge again when the amount changes after a successful payment', async () => {
+          const first = await donate()
+          metadata.amount = '2000'
+
+          expect((await donate()).id).toBe(first.id)
+          expect(payments).toHaveLength(1)
+        })
+
+        it('should allow a new attempt after a declined payment', async () => {
+          nextStatus = 'requires_payment_method'
+          await donate().catch(() => undefined)
+          nextStatus = 'succeeded'
+          metadata.amount = '500'
+
+          expect(await donate()).toMatchObject({ status: 'succeeded', amount: 500 })
+          expect(payments).toHaveLength(2)
+        })
+
+        it('should resume a payment waiting for authentication', async () => {
+          nextStatus = 'requires_action'
+          const first = await donate()
+
+          expect((await donate()).id).toBe(first.id)
+          expect(payments).toHaveLength(1)
+        })
+
+        it('should not resume a payment waiting for authentication with another amount', async () => {
+          nextStatus = 'requires_action'
+          await donate()
+          metadata.amount = '2000'
+
+          expect(await donate()).toMatchObject({ id: 'pi_2', amount: 2000 })
+        })
+      },
+    )
+  })
+
   describe('convertSingleSubscriptionCurrency', () => {
     // Mock subscription with all required fields for currency conversion
     const mockBgnSubscription = {
