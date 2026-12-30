@@ -170,6 +170,7 @@ function buildProbes(c: StripeApiClient): Probe[] {
     },
     { method: 'cancelPaymentIntent', requiresScope: 'rak_payment_intent_write', run: () => c.cancelPaymentIntent('pi_x', {}) },
     { method: 'retrievePaymentIntent', requiresScope: 'rak_payment_intent_read', run: () => c.retrievePaymentIntent('pi_x') },
+    { method: 'listPaymentIntents', requiresScope: 'rak_payment_intent_read', run: () => c.listPaymentIntents({}) },
 
     // PaymentMethods
     { method: 'listPaymentMethods', requiresScope: 'rak_payment_method_read', run: () => c.listPaymentMethods({ customer: 'cus_x' }) },
